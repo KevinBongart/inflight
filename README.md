@@ -17,6 +17,42 @@ The answer is YES, SORT OF or NO, with what to do.
 | 64 | The command was mistyped |
 | 74 | The output couldn't be written |
 
+## Install
+
+You need a Mac and a few minutes on a good connection: do this before you
+fly.
+
+1. Install Apple's command line tools, which Rust needs to build programs. If
+   you already have them, this says so.
+
+       xcode-select --install
+
+2. Install Rust 1.88 or later with [rustup](https://rustup.rs), then open a
+   new terminal window. If you already have it, `rustup update` is enough.
+
+       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+3. Download and compile inflight.
+
+       git clone https://github.com/KevinBongart/inflight.git
+       cd inflight
+       cargo install --path . --locked
+
+4. Try it.
+
+       inflight
+
+If the terminal says `command not found: inflight`, add `~/.cargo/bin` to your
+`PATH`, which rustup normally does for you:
+
+    echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+
+To update, run `git pull` in the `inflight` folder, then the `cargo install`
+command again. To remove it, run `cargo uninstall inflight`.
+
+ExpressVPN and Tailscale are optional: inflight only looks at whether they are
+there.
+
 ## What it checks
 
 From your Mac outwards: wifi joined, address given (DHCP), Low Data Mode, VPNs
@@ -75,7 +111,8 @@ Rules to keep when changing it:
 
     cargo test
     cargo clippy --all-targets
-    cargo install --path . --offline    # install after a change
+    cargo run                           # try a change without installing it
+    cargo install --path . --locked     # install it; add --offline on a plane
 
 `tests/cli.rs` runs the real command against pretend networks on this Mac. The
 tests send nothing to the internet, so they work, and are safe, on a plane.
