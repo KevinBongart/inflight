@@ -2,36 +2,97 @@
 
 Will Claude work on this wifi right now, and if not, what should I do? macOS only.
 
-    inflight          # check once (usually 10 to 20 seconds, a minute at worst)
+    inflight          # check once (usually 10 to 20 seconds, about a minute at worst)
     inflight --speed  # also measure speed, which uses about 150 kB
     inflight watch    # keep checking, beep when things change
     inflight portal   # open the wifi's login page
 
-The answer is YES, SORT OF or NO, with what to do. Exit codes: 0, 1, 2.
+The answer is YES, SORT OF or NO, with what to do.
 
-It checks, from your Mac outwards: wifi joined, address given (DHCP), Low Data
-Mode, VPNs (ExpressVPN, Tailscale, others) and whether something on the Mac
-blocks traffic, login page in the way, name lookup (DNS), ping, Claude (two
-tries), certificates and wifi signal. It never changes your settings.
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Claude should work |
+| 1 | It is struggling (for `portal`: the browser didn't open) |
+| 2 | It won't work |
+| 64 | The command was mistyped |
+| 74 | The output couldn't be written |
+
+## What it checks
+
+From your Mac outwards: wifi joined, address given (DHCP), Low Data Mode, VPNs
+(ExpressVPN, Tailscale, others) and whether something on the Mac blocks
+traffic, login page in the way, name lookup (DNS), ping, Claude (two tries),
+certificates and wifi signal. It never changes your settings.
 
 It is gentle: a few tiny requests, and extras only when something fails.
 `watch` sends one tiny request a minute while things work, and slows down to
 one check every two minutes while they don't.
 
-When certificates are rejected it works out why: the Mac's clock is wrong, the
-wifi is answering in place of the real site, or the Mac itself is confused (the
-one case where a reboot helps).
+When certificates are rejected it works out why:
+
+- the Mac's clock is wrong;
+- the wifi is answering in place of the real site, or did so for a moment;
+- the Mac itself is confused, the one case where a reboot helps.
 
 macOS hides the network's name from command line tools, so it can't show which
 wifi you're on.
 
+## Accessibility
+
+Every result says in words what it means; color and symbols only repeat it.
+`--plain` leaves both out ("Wifi: OK, joined a network"), which suits screen
+readers. Color also goes away with `NO_COLOR`, in simple terminals, and when
+the output goes to a file or another command.
+
+## How it works
+
 Reaching Claude decides the answer; the layers below explain why it fails.
-The rules are in `src/verdict.rs`, the measurements in
-`src/probe.rs` (network) and `src/mac.rs` (this Mac).
+
+| File | Job |
+| --- | --- |
+| `src/main.rs` | The command line, a single check, opening the login page |
+| `src/check.rs` | One round of checks: what runs when, and what runs at once |
+| `src/mac.rs` | Looks at this Mac: wifi, address, route, signal, VPNs |
+| `src/web.rs` | Looks at the network: login page, DNS, ping, Claude, speed |
+| `src/certificates.rs` | Finds out why a secure connection was rejected |
+| `src/report.rs` | What was found, as plain data |
+| `src/verdict.rs` | Turns that into one answer; the rules are here |
+| `src/show.rs` | Puts results into words, and prints them |
+| `src/watch.rs` | `inflight watch` |
+| `src/command.rs` | Runs macOS tools with a time limit |
+
+Rules to keep when changing it:
+
+- **Be gentle.** Any new request must be tiny, and only sent when needed.
+- **Don't trust the network.** Its text goes through `Screen`, which removes
+  control codes; only `http` and `https` addresses are opened; pages over
+  64 kB are cut off.
+- **Say "can't tell" when a check fails to run.** Wrong advice is worse than
+  none, above all "reboot".
+- **Use plain words**, with one clear thing to do.
+
+## Changing it
 
     cargo test
+    cargo clippy --all-targets
     cargo install --path . --offline    # install after a change
 
-To simulate a failure, point a check elsewhere with `INFLIGHT_CLAUDE_URL`,
-`INFLIGHT_OTHER_URL`, `INFLIGHT_PORTAL_URL`, `INFLIGHT_STATUS_URL`,
-`INFLIGHT_DOWNLOAD_URL`, `INFLIGHT_UPLOAD_URL` or `INFLIGHT_PING_HOST`.
+`tests/cli.rs` runs the real command against pretend networks on this Mac. The
+tests send nothing to the internet, so they work, and are safe, on a plane.
+
+To simulate a failure yourself, set any of these:
+
+| Setting | Replaces |
+| --- | --- |
+| `INFLIGHT_CLAUDE_URL` | The address used to reach Claude |
+| `INFLIGHT_OTHER_URL` | The unrelated web page |
+| `INFLIGHT_PORTAL_URL` | The login page test |
+| `INFLIGHT_STATUS_URL` | Claude's status page |
+| `INFLIGHT_DOWNLOAD_URL`, `INFLIGHT_UPLOAD_URL` | The speed test |
+| `INFLIGHT_PING_HOST` | The address to ping |
+| `INFLIGHT_NAMES` | The site names to look up, separated by commas |
+| `INFLIGHT_SIGNAL` | The wifi signal, such as `-85` |
+
+For example, this pretends that Claude is unreachable:
+
+    INFLIGHT_CLAUDE_URL=http://localhost:9 inflight
