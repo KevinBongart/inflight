@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::mac;
 use crate::verdict::{Address, Fetch, Ping, Portal, Speed, Wifi};
 
 /// The page macOS itself uses to detect login pages. Plain http on purpose:
@@ -30,27 +31,41 @@ fn url(name: &str, default: &str) -> String {
     std::env::var(format!("INFLIGHT_{name}_URL")).unwrap_or_else(|_| default.into())
 }
 
-/// Runs a command and returns its output, or None if it can't start or
-/// outlives `timeout`. A non-zero exit still returns output: ping and curl
-/// use it to report ordinary failures.
-fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+pub struct Output {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).ok();
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Runs a command, or gives None if it can't start or outlives `timeout`.
+pub fn run_full(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).ok();
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
+    let stdout = drain(child.stdout.take()?);
+    let stderr = drain(child.stderr.take()?);
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok(),
+            Ok(Some(status)) => {
+                return Some(Output {
+                    stdout: stdout.join().ok()?,
+                    stderr: stderr.join().ok()?,
+                    success: status.success(),
+                });
+            }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             _ => {
                 child.kill().ok();
@@ -61,7 +76,13 @@ fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     }
 }
 
-const LOCAL: Duration = Duration::from_secs(5);
+/// Just the output. A failing command still returns it: ping and curl use
+/// their exit code to report ordinary network failures.
+pub fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    run_full(program, args, timeout).map(|o| o.stdout)
+}
+
+pub const LOCAL: Duration = Duration::from_secs(5);
 
 // ---- This Mac and the wifi ----
 
@@ -127,9 +148,10 @@ fn parse_summary(summary: &str) -> (Wifi, Address) {
 }
 
 /// The interface internet traffic leaves by: the wifi device normally,
-/// "utun…" behind a VPN, None when there is no way out.
-pub fn default_route() -> Option<String> {
-    run("/sbin/route", &["-n", "get", "default"], LOCAL)?
+/// "utun…" behind a VPN, None when there is no way out. Asks about a real
+/// address because VPNs often leave the "default" route untouched.
+pub fn internet_route() -> Option<String> {
+    run("/sbin/route", &["-n", "get", "1.1.1.1"], LOCAL)?
         .lines()
         .find_map(|l| l.trim().strip_prefix("interface: ").map(str::to_string))
 }
@@ -182,7 +204,8 @@ fn to_fetch(report: &Value) -> Fetch {
         },
         // Wrong or untrusted certificate.
         Some(51 | 60) => Fetch::Intercepted,
-        Some(6) => Fetch::Failed("couldn't look up the name".into()),
+        Some(35) => Fetch::Cut,
+        Some(6) => Fetch::NameNotFound,
         Some(28) => Fetch::Failed("no answer in time".into()),
         _ => Fetch::Failed("connection dropped".into()),
     }
@@ -195,31 +218,45 @@ fn fetch(url: &str) -> Fetch {
     }
 }
 
-/// Several separate connections, a little apart, because a spotty link
-/// often fails one and lets the next through.
-pub fn claude(tries: u64) -> Vec<Fetch> {
-    let handles: Vec<_> = (0..tries)
-        .map(|i| {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(i * 1500));
-                fetch(&url("CLAUDE", CLAUDE_URL))
-            })
-        })
-        .collect();
-    handles
-        .into_iter()
-        .map(|h| h.join().unwrap_or(Fetch::Failed("check crashed".into())))
-        .collect()
+/// Where Claude lives, for a closer look at its certificate.
+pub fn claude_host() -> (String, u16) {
+    let url = url("CLAUDE", CLAUDE_URL);
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&url)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    match host.split_once(':') {
+        Some((name, port)) => (name.into(), port.parse().unwrap_or(443)),
+        None => (host.into(), 443),
+    }
+}
+
+/// One tiny request to Claude, on a new connection. Also returns the
+/// certificates that came with it.
+pub fn claude() -> (Fetch, String) {
+    match curl(&url("CLAUDE", CLAUDE_URL), FETCH_TIMEOUT, &[]) {
+        Some((_, report)) => {
+            let certs = report["certs"].as_str().unwrap_or_default().to_string();
+            (to_fetch(&report), certs)
+        }
+        None => (Fetch::Failed("no answer in time".into()), String::new()),
+    }
 }
 
 pub fn other_site() -> Fetch {
     fetch(&url("OTHER", OTHER_SITE_URL))
 }
 
-pub fn portal() -> Portal {
-    match curl(&url("PORTAL", PORTAL_TEST_URL), FETCH_TIMEOUT, &[]) {
-        Some((body, report)) => to_portal(&body, &report),
-        None => Portal::Unknown("no answer in time".into()),
+/// Loads Apple's test page. Its headers also tell the real time, over plain
+/// http, so that works even when secure connections don't.
+pub fn portal() -> (Portal, Option<i64>) {
+    let headers = ["-D", "-"];
+    match curl(&url("PORTAL", PORTAL_TEST_URL), FETCH_TIMEOUT, &headers) {
+        Some((page, report)) => (to_portal(&page, &report), mac::clock_error(&page)),
+        None => (Portal::Unknown("no answer in time".into()), None),
     }
 }
 
@@ -238,6 +275,8 @@ fn to_portal(body: &str, report: &Value) -> Portal {
                 .map(str::to_string),
         },
         Fetch::Failed(why) => Portal::Unknown(why),
+        Fetch::NameNotFound => Portal::Unknown("couldn't look up the name".into()),
+        Fetch::Cut | Fetch::Skipped => Portal::Unknown("connection dropped".into()),
     }
 }
 
@@ -261,10 +300,20 @@ pub fn dns() -> (usize, usize) {
     (found, NAMES.len())
 }
 
-pub fn ping() -> Option<Ping> {
+/// The second value is true when this Mac itself refused to send, which is
+/// what a firewall or a VPN's kill switch does.
+pub fn ping() -> (Option<Ping>, bool) {
     let host = std::env::var("INFLIGHT_PING_HOST").unwrap_or_else(|_| "1.1.1.1".into());
-    let args = ["-n", "-c", "5", "-i", "0.5", "-t", "8", &host];
-    parse_ping(&run("/sbin/ping", &args, Duration::from_secs(10))?)
+    let args = ["-n", "-c", "3", "-i", "1", "-t", "6", &host];
+    match run_full("/sbin/ping", &args, Duration::from_secs(8)) {
+        Some(out) => (parse_ping(&out.stdout), refused_to_send(&out.stderr)),
+        None => (None, false),
+    }
+}
+
+fn refused_to_send(stderr: &str) -> bool {
+    stderr.contains("sendto: No route to host")
+        || stderr.contains("sendto: Operation not permitted")
 }
 
 fn parse_ping(out: &str) -> Option<Ping> {
@@ -422,6 +471,12 @@ mod tests {
         assert_eq!(to_portal("", &odd), Portal::LoginRequired { url: None });
         let timeout = json!({"exitcode": 28, "http_code": 0});
         assert!(matches!(to_portal("", &timeout), Portal::Unknown(_)));
+    }
+
+    #[test]
+    fn tells_refused_from_lost() {
+        assert!(refused_to_send("ping: sendto: No route to host\n"));
+        assert!(!refused_to_send(""));
     }
 
     #[test]

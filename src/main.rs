@@ -1,5 +1,6 @@
 //! inflight: will Claude work on this wifi right now, and if not, what to do?
 
+mod mac;
 mod probe;
 mod verdict;
 
@@ -11,7 +12,9 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::{Parser, Subcommand};
 
-use verdict::{Address, Fetch, Level, Portal, Report, Speed, Verdict, Wifi};
+use verdict::{
+    Address, CertProblem, Fetch, Level, Portal, Report, Speed, Tailscale, Verdict, Vpn, Wifi,
+};
 
 /// Will Claude work on this wifi right now, and if not, what should I do?
 ///
@@ -19,6 +22,10 @@ use verdict::{Address, Fetch, Level, Portal, Report, Speed, Verdict, Wifi};
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// Also measure speed, which uses about 150 kB
+    #[arg(long)]
+    speed: bool,
+
     #[command(subcommand)]
     command: Option<Mode>,
 }
@@ -31,11 +38,19 @@ enum Mode {
     Portal,
 }
 
-const WATCH_PAUSE: Duration = Duration::from_secs(15);
+/// Watching is one tiny request a minute while things work. While they don't,
+/// it looks again sooner, then less and less often.
+const PAUSE_WORKING: Duration = Duration::from_secs(60);
+const PAUSES_DOWN: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
-        None => check(),
+    let cli = Cli::parse();
+    match cli.command {
+        None => check(cli.speed),
         Some(Mode::Watch) => watch(),
         Some(Mode::Portal) => open_portal(),
     }
@@ -92,9 +107,9 @@ fn exit_code(level: Level) -> ExitCode {
 
 // ---- Modes ----
 
-fn check() -> ExitCode {
-    println!("Checking, this takes up to 45 seconds on a bad connection…\n");
-    let report = gather(3, true);
+fn check(speed: bool) -> ExitCode {
+    println!("Checking, this takes up to a minute on a bad connection…\n");
+    let report = gather(true, speed);
     let v = verdict::judge(&report, None);
     println!("\n{}\n{}", headline(&v), v.advice);
     if v.action == verdict::Action::WaitForClaude
@@ -105,66 +120,89 @@ fn check() -> ExitCode {
     exit_code(v.level)
 }
 
-/// Runs every check at once and, if `verbose`, prints results from the
-/// closest layer to the farthest. Watching skips the slow extras.
-fn gather(claude_tries: u64, verbose: bool) -> Report {
+/// Runs the checks and, if `verbose`, prints results from the closest layer
+/// to the farthest. Sends as little as it can: three tiny checks at once,
+/// then a second try at Claude, then extras only if something is wrong.
+fn gather(verbose: bool, with_speed: bool) -> Report {
     let device = probe::wifi_device();
-    let (wifi, address) = probe::wifi_and_address(device.as_deref());
-    let route = probe::default_route();
+    let route = probe::internet_route();
+    let (host, port) = probe::claude_host();
 
     thread::scope(|s| {
         let signal = verbose.then(|| s.spawn(probe::signal_dbm));
+        let vpn = s.spawn(|| mac::vpn(route.as_deref()));
         let portal = s.spawn(probe::portal);
         let dns = s.spawn(probe::dns);
         let ping = s.spawn(probe::ping);
-        let other_site = s.spawn(probe::other_site);
-        let claude = s.spawn(move || probe::claude(claude_tries));
+        let first_try = s.spawn(probe::claude);
 
+        let (wifi, address) = probe::wifi_and_address(device.as_deref());
+        let vpn = vpn.join().expect("the VPN check doesn't panic");
         if verbose {
             show_wifi(&wifi);
             show_address(&address);
+            show_low_data(device.as_deref().and_then(mac::low_data_mode));
             show_route(route.as_deref(), device.as_deref());
+            show_vpn(&vpn);
         }
-        let portal = portal
+        let (portal, clock_error) = portal
             .join()
-            .unwrap_or(Portal::Unknown("check crashed".into()));
+            .unwrap_or((Portal::Unknown("check crashed".into()), None));
+        let names = dns.join().unwrap_or((0, 1));
+        let (ping, refused) = ping.join().unwrap_or((None, false));
+        // Without a way out, refusing to send is normal.
+        let blocked_on_mac = refused && route.is_some();
         if verbose {
             show_portal(&portal);
+            show_dns(names.0, names.1);
+            show_ping(ping.as_ref(), blocked_on_mac);
         }
-        let (found, asked) = dns.join().unwrap_or((0, 1));
-        if verbose {
-            show_dns(found, asked);
-        }
-        let ping = ping.join().ok().flatten();
-        if verbose {
-            show_ping(ping.as_ref());
-        }
-        let other_site = other_site
+
+        let (first, certs) = first_try
             .join()
-            .unwrap_or(Fetch::Failed("check crashed".into()));
+            .unwrap_or((Fetch::Failed("check crashed".into()), String::new()));
+        let first_ok = verdict::successes(std::slice::from_ref(&first)) == 1;
+        let other_site = (!first_ok).then(|| s.spawn(probe::other_site));
+        let (second, _) = probe::claude();
+        let claude = vec![first, second];
+        let other_site = match other_site {
+            Some(h) => h.join().unwrap_or(Fetch::Failed("check crashed".into())),
+            None => Fetch::Skipped,
+        };
         if verbose {
-            show_fetch("Tiny web page", &other_site);
-        }
-        let claude = claude.join().unwrap_or_default();
-        if verbose {
+            if other_site != Fetch::Skipped {
+                show_fetch("Tiny web page", &other_site);
+            }
             show_claude(&claude);
         }
-        // Last and alone, so it doesn't slow the other checks down.
-        let speed = if verbose && verdict::successes(&claude) > 0 {
+
+        let cert_problem =
+            if claude.contains(&Fetch::Intercepted) || other_site == Fetch::Intercepted {
+                Some(mac::explain_bad_certificate(&host, port, clock_error))
+            } else {
+                mac::check_good_certificate(&certs, &host)
+            };
+        let speed = if with_speed {
             probe::speed()
         } else {
             Speed::default()
         };
         let signal_dbm = signal.and_then(|h| h.join().ok().flatten());
         if verbose {
-            show_speed(&speed);
+            show_certificates(cert_problem.as_ref(), verdict::successes(&claude) > 0);
+            if with_speed {
+                show_speed(&speed);
+            }
             show_signal(signal_dbm);
         }
         Report {
+            vpn,
+            blocked_on_mac,
+            cert_problem,
             wifi,
             address,
             portal,
-            names: (found, asked),
+            names,
             ping,
             other_site,
             claude,
@@ -172,6 +210,80 @@ fn gather(claude_tries: u64, verbose: bool) -> Report {
             signal_dbm,
         }
     })
+}
+
+fn show_low_data(on: Option<bool>) {
+    match on {
+        Some(true) => line(
+            Mark::Good,
+            "Low Data Mode",
+            "on, so macOS holds back background traffic",
+        ),
+        Some(false) => line(
+            Mark::Info,
+            "Low Data Mode",
+            "off; turning it on in this wifi's settings leaves more room for Claude",
+        ),
+        None => {}
+    }
+}
+
+fn show_vpn(vpn: &Vpn) {
+    let tailscale = match vpn.tailscale {
+        Tailscale::NotInstalled => None,
+        Tailscale::Off => Some("Tailscale is off"),
+        Tailscale::On => Some("Tailscale is on, only for your own machines"),
+        Tailscale::OnForEverything => Some("Tailscale carries all your traffic"),
+    };
+    let express = vpn.expressvpn.then(|| {
+        if vpn.tunnel && vpn.culprit() == "ExpressVPN" {
+            "ExpressVPN looks connected"
+        } else {
+            "ExpressVPN is not connected"
+        }
+    });
+    let other = (vpn.tunnel && vpn.culprit() == "a VPN").then_some("a VPN carries your traffic");
+    let parts: Vec<&str> = [express, tailscale, other].into_iter().flatten().collect();
+    let mark = if vpn.tunnel { Mark::Meh } else { Mark::Good };
+    line(
+        mark,
+        "VPN",
+        &if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        },
+    );
+}
+
+fn show_certificates(problem: Option<&CertProblem>, reached: bool) {
+    match problem {
+        Some(CertProblem::WrongClock { minutes }) => {
+            line(
+                Mark::Bad,
+                "Certificates",
+                &format!(
+                    "rejected: this Mac's clock is off by {} minutes",
+                    minutes.abs()
+                ),
+            );
+        }
+        Some(CertProblem::Swapped { issuer }) => {
+            let by = issuer.as_deref().unwrap_or("unknown");
+            line(
+                Mark::Bad,
+                "Certificates",
+                &format!("replaced by the network (signed by \"{by}\")"),
+            );
+        }
+        Some(CertProblem::MacConfused) => line(
+            Mark::Bad,
+            "Certificates",
+            "valid, but this Mac rejects them",
+        ),
+        None if reached => line(Mark::Good, "Certificates", "genuine"),
+        None => {}
+    }
 }
 
 fn show_wifi(wifi: &Wifi) {
@@ -204,13 +316,7 @@ fn show_address(address: &Address) {
 fn show_route(route: Option<&str>, wifi_device: Option<&str>) {
     match route {
         None => line(Mark::Bad, "Way out", "no route to the internet"),
-        Some(r) if r.starts_with("utun") => {
-            line(
-                Mark::Info,
-                "Way out",
-                "through a VPN; try turning it off if things are bad",
-            );
-        }
+        Some(r) if mac::is_tunnel(r) => {}
         Some(r) if Some(r) != wifi_device => {
             line(
                 Mark::Info,
@@ -249,8 +355,13 @@ fn show_dns(found: usize, asked: usize) {
     }
 }
 
-fn show_ping(ping: Option<&verdict::Ping>) {
+fn show_ping(ping: Option<&verdict::Ping>, blocked_on_mac: bool) {
     match ping {
+        _ if blocked_on_mac => line(
+            Mark::Bad,
+            "Ping",
+            "this Mac refuses to send it: a VPN or firewall is blocking",
+        ),
         Some(p) if p.loss_percent < 100.0 => {
             let mark = if p.loss_percent > 0.0 {
                 Mark::Meh
@@ -275,8 +386,11 @@ fn describe(fetch: &Fetch) -> String {
             format!("error {status} after {seconds:.1}s")
         }
         Fetch::Answered { seconds, .. } => format!("loads in {seconds:.1}s"),
-        Fetch::Intercepted => "blocked by a login page".into(),
+        Fetch::Intercepted => "certificate rejected".into(),
         Fetch::Failed(why) => why.clone(),
+        Fetch::Cut => "the secure connection was hung up on".into(),
+        Fetch::NameNotFound => "couldn't look up the name (DNS)".into(),
+        Fetch::Skipped => "not checked".into(),
     }
 }
 
@@ -331,24 +445,36 @@ fn show_signal(dbm: Option<i32>) {
 }
 
 fn watch() -> ExitCode {
-    println!("Watching until you press Ctrl-C.\n");
+    println!("Watching gently until you press Ctrl-C.\n");
     let mut previous: Option<Verdict> = None;
     let mut down_since: Option<Instant> = None;
+    let mut failures = 0;
     loop {
-        let report = gather(2, false);
-        if verdict::successes(&report.claude) > 0 {
+        // One tiny request; the full set of checks only runs if it fails.
+        let (quick, _) = probe::claude();
+        let (v, tries) = if verdict::successes(std::slice::from_ref(&quick)) == 1 {
+            let tries = vec![quick];
+            (verdict::judge_quick(&tries), tries)
+        } else {
+            let mut report = gather(false, false);
+            report.claude.push(quick);
+            let down_for = down_since.map(|t| t.elapsed());
+            (verdict::judge(&report, down_for), report.claude)
+        };
+        if verdict::successes(&tries) > 0 {
             down_since = None;
+            failures = 0;
         } else {
             down_since.get_or_insert_with(Instant::now);
+            failures += 1;
         }
-        let v = verdict::judge(&report, down_since.map(|t| t.elapsed()));
         let changed = previous.as_ref().is_some_and(|p| p.level != v.level);
         let bell = if changed && std::io::stdout().is_terminal() {
             "\x07"
         } else {
             ""
         };
-        let time = verdict::median_seconds(&report.claude)
+        let time = verdict::median_seconds(&tries)
             .map(|s| format!(" ({s:.1}s)"))
             .unwrap_or_default();
         println!("{bell}{}  {}{time}", clock(), headline(&v));
@@ -357,7 +483,10 @@ fn watch() -> ExitCode {
         }
         std::io::stdout().flush().ok();
         previous = Some(v);
-        thread::sleep(WATCH_PAUSE);
+        thread::sleep(match failures {
+            0 => PAUSE_WORKING,
+            n => PAUSES_DOWN[(n - 1).min(PAUSES_DOWN.len() - 1)],
+        });
     }
 }
 
@@ -371,7 +500,7 @@ fn clock() -> String {
 
 fn open_portal() -> ExitCode {
     println!("Looking for the login page…");
-    let url = match probe::portal() {
+    let url = match probe::portal().0 {
         Portal::Clear { .. } => {
             println!("No login needed: the internet is already open to you.");
             return ExitCode::SUCCESS;

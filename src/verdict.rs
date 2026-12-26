@@ -10,8 +10,14 @@ pub enum Fetch {
     Answered { status: u16, seconds: f64 },
     /// The secure connection was tampered with, which is what login pages do.
     Intercepted,
+    /// Connected, then hung up on while setting up the secure connection.
+    Cut,
+    /// The site's name couldn't be turned into an address (DNS).
+    NameNotFound,
     /// No answer; the text says why.
     Failed(String),
+    /// Not worth the traffic this time.
+    Skipped,
 }
 
 impl Fetch {
@@ -62,8 +68,69 @@ pub struct Speed {
     pub up: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tailscale {
+    NotInstalled,
+    Off,
+    /// Only reaches your own machines; the internet goes out normally.
+    On,
+    /// Using an exit node: all traffic goes through it.
+    OnForEverything,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vpn {
+    /// Internet traffic really goes through a VPN right now.
+    pub tunnel: bool,
+    /// ExpressVPN's background service is running, connected or not.
+    pub expressvpn: bool,
+    pub tailscale: Tailscale,
+    pub dns_through_tailscale: bool,
+}
+
+impl Vpn {
+    /// The likeliest owner of the tunnel, or of a block.
+    pub fn culprit(&self) -> &'static str {
+        match self {
+            Vpn {
+                tailscale: Tailscale::OnForEverything,
+                ..
+            } => "Tailscale",
+            Vpn {
+                expressvpn: true, ..
+            } => "ExpressVPN",
+            _ => "a VPN",
+        }
+    }
+
+    fn how_to_disable(&self) -> &'static str {
+        match self.culprit() {
+            "Tailscale" => "Click Tailscale in the menu bar and disconnect.",
+            "ExpressVPN" => {
+                "Open ExpressVPN and disconnect. If that isn't enough, turn off Network Lock in its settings, then quit it."
+            }
+            _ => "Turn off any VPN or firewall app you have running.",
+        }
+    }
+}
+
+/// Why secure connections are being rejected.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CertProblem {
+    /// Certificates look expired because this Mac has the wrong time.
+    WrongClock { minutes: i64 },
+    /// The network answers in the site's place, with its own certificate.
+    Swapped { issuer: Option<String> },
+    /// The certificate is fine, but this Mac says it isn't.
+    MacConfused,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub vpn: Vpn,
+    /// This Mac refused to send anything, although it has a way out.
+    pub blocked_on_mac: bool,
+    pub cert_problem: Option<CertProblem>,
     pub wifi: Wifi,
     pub address: Address,
     pub portal: Portal,
@@ -92,6 +159,9 @@ pub enum Action {
     JoinWifi,
     Reconnect,
     WaitForClaude,
+    DisableVpn,
+    FixClock,
+    Reboot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,8 +178,8 @@ const SLOW_SECONDS: f64 = 6.0;
 /// Claude Code uploads the whole conversation with every message, often
 /// hundreds of kB, so a slow upload looks exactly like a hang.
 const SLOW_UPLOAD_KBPS: f64 = 15.0;
-/// Pings lost before we call it patchy. One or two in five is normal in the air.
-const HEAVY_LOSS_PERCENT: f64 = 50.0;
+/// Pings lost before we call it patchy: two of the three.
+const HEAVY_LOSS_PERCENT: f64 = 60.0;
 /// How long to blame the satellite before suggesting a reconnect.
 pub const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
@@ -151,7 +221,41 @@ fn verdict(level: Level, action: Action, headline: &str, advice: &str) -> Verdic
     }
 }
 
+/// Judges a successful quick request to Claude, when nothing else was checked.
+pub fn judge_quick(claude: &[Fetch]) -> Verdict {
+    match median_seconds(claude) {
+        Some(s) if s > SLOW_SECONDS => very_slow(s),
+        _ => works(),
+    }
+}
+
+fn works() -> Verdict {
+    verdict(
+        Level::Yes,
+        Action::KeepGoing,
+        "Claude should work",
+        "If it seems stuck for more than 2 minutes, press Esc and tell it to continue.",
+    )
+}
+
+fn very_slow(seconds: f64) -> Verdict {
+    verdict(
+        Level::Struggling,
+        Action::Wait,
+        "Claude works, but very slowly",
+        &format!("A tiny request takes {seconds:.0} seconds. {PATIENT}"),
+    )
+}
+
+const PATIENT: &str = "Be patient and don't reconnect. If nothing moves for 3 minutes, press Esc and tell it to continue.";
+
 fn judge_reachable(r: &Report, ok: usize) -> Verdict {
+    if r.cert_problem == Some(CertProblem::MacConfused) {
+        return mac_confused(
+            Level::Struggling,
+            "Claude answers, but your Mac rejects valid certificates",
+        );
+    }
     let total = r.claude.len();
     let seconds = median_seconds(&r.claude).unwrap_or_default();
     let slow_upload = r.speed.up.is_some_and(|kbps| kbps < SLOW_UPLOAD_KBPS);
@@ -187,16 +291,19 @@ fn judge_reachable(r: &Report, ok: usize) -> Verdict {
             "Long conversations will take a while to send.".to_string(),
         )
     } else {
-        return verdict(
-            Level::Yes,
-            Action::KeepGoing,
-            "Claude should work",
-            "If it seems stuck for more than 2 minutes, press Esc and tell it to continue.",
-        );
+        return works();
     };
-    let mut advice = format!(
-        "{reason} Be patient and don't reconnect. If nothing moves for 3 minutes, press Esc and tell it to continue."
-    );
+    let mut advice = format!("{reason} {PATIENT}");
+    if r.vpn.tunnel {
+        advice.push_str(&format!(
+            " You're going through {}, which slows things down. {}",
+            r.vpn.culprit(),
+            r.vpn.how_to_disable()
+        ));
+    }
+    if r.names.0 < r.names.1 && r.vpn.dns_through_tailscale {
+        advice.push_str(" Tailscale is handling name lookups: try disconnecting it.");
+    }
     if r.signal_dbm.is_some_and(|dbm| dbm < WEAK_SIGNAL_DBM) {
         advice.push_str(
             " Your wifi signal is weak too: moving the laptop away from metal or bags may help.",
@@ -205,14 +312,97 @@ fn judge_reachable(r: &Report, ok: usize) -> Verdict {
     verdict(Level::Struggling, Action::Wait, headline, &advice)
 }
 
+fn mac_confused(level: Level, headline: &str) -> Verdict {
+    verdict(
+        level,
+        Action::Reboot,
+        headline,
+        "The wifi and the sites are fine; your Mac's own certificate check is stuck. Reboot the Mac: this is the one case where it really helps.",
+    )
+}
+
+fn judge_certificates(problem: &CertProblem) -> Verdict {
+    match problem {
+        CertProblem::WrongClock { minutes } => verdict(
+            Level::No,
+            Action::FixClock,
+            &format!(
+                "Your Mac's clock is off by {} minutes, so certificates look invalid",
+                minutes.abs()
+            ),
+            "In System Settings, General, Date & Time, turn \"set time automatically\" off and on, or set it by hand.",
+        ),
+        CertProblem::Swapped { issuer } => {
+            let by = issuer
+                .as_ref()
+                .map(|i| format!(" (signed by \"{i}\")"))
+                .unwrap_or_default();
+            verdict(
+                Level::No,
+                Action::OpenPortal,
+                &format!("The wifi is answering in place of secure sites{by}"),
+                "Usually your login or pass has lapsed. Run `inflight portal` and log in again; if no login page shows up, turn wifi off and on. Don't click past certificate warnings.",
+            )
+        }
+        CertProblem::MacConfused => {
+            mac_confused(Level::No, "Your Mac is rejecting valid certificates")
+        }
+    }
+}
+
 fn judge_unreachable(r: &Report, down_for: Option<Duration>) -> Verdict {
-    let intercepted = r.other_site == Fetch::Intercepted || r.claude.contains(&Fetch::Intercepted);
-    if matches!(r.portal, Portal::LoginRequired { .. }) || intercepted {
+    if r.blocked_on_mac {
+        return verdict(
+            Level::No,
+            Action::DisableVpn,
+            &format!(
+                "Something on this Mac blocks the internet, probably {}",
+                r.vpn.culprit()
+            ),
+            &format!("The wifi isn't the problem. {}", r.vpn.how_to_disable()),
+        );
+    }
+    if matches!(r.portal, Portal::LoginRequired { .. }) {
+        let vpn_first = if r.vpn.tunnel {
+            format!(
+                "Your VPN can hide the login page. {} Then run",
+                r.vpn.how_to_disable()
+            )
+        } else {
+            "Run".to_string()
+        };
         return verdict(
             Level::No,
             Action::OpenPortal,
             "The wifi wants you to log in again",
-            "Run `inflight portal` to open the login page, and sign in with the pass you already paid for.",
+            &format!(
+                "{vpn_first} `inflight portal` to open the login page, and sign in with the pass you already paid for."
+            ),
+        );
+    }
+    if let Some(problem) = &r.cert_problem {
+        return judge_certificates(problem);
+    }
+    let nothing_works = !r.other_site.ok() && !matches!(r.portal, Portal::Clear { .. });
+    if r.vpn.tunnel && nothing_works {
+        return verdict(
+            Level::No,
+            Action::DisableVpn,
+            &format!("Nothing gets through {}", r.vpn.culprit()),
+            &format!(
+                "Try without it before blaming the wifi. {}",
+                r.vpn.how_to_disable()
+            ),
+        );
+    }
+
+    let internet_works = r.other_site.ok() || matches!(r.portal, Portal::Clear { .. });
+    if internet_works && r.claude.iter().all(|f| *f == Fetch::NameNotFound) {
+        return verdict(
+            Level::No,
+            Action::Wait,
+            "The internet works, but your Mac can't find Claude's address",
+            "macOS remembers a failed lookup for a while, even once it would work again. It usually clears within a minute or two, so check again then. To clear it now, run: sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder",
         );
     }
 
@@ -236,6 +426,15 @@ fn judge_unreachable(r: &Report, down_for: Option<Duration>) -> Verdict {
                 "Either Claude is having trouble or this network blocks it. Wait a few minutes; reconnecting or rebooting won't help.",
             )
         };
+    }
+
+    if r.claude.iter().all(|f| *f == Fetch::Cut) {
+        return verdict(
+            Level::No,
+            Action::Wait,
+            "The wifi hangs up on secure connections",
+            "This often passes by itself. Wait a few minutes; if it doesn't, run `inflight portal` in case your pass needs a new login.",
+        );
     }
 
     // Some sign of life beyond the plane: leave the connection alone.
@@ -325,6 +524,14 @@ mod tests {
 
     fn healthy() -> Report {
         Report {
+            vpn: Vpn {
+                tunnel: false,
+                expressvpn: true,
+                tailscale: Tailscale::Off,
+                dns_through_tailscale: false,
+            },
+            blocked_on_mac: false,
+            cert_problem: None,
             wifi: Wifi::Joined,
             address: Address::Assigned {
                 ip: "10.0.0.23".into(),
@@ -434,18 +641,101 @@ mod tests {
         assert_eq!(outcome(&r), (Level::Yes, Action::KeepGoing));
     }
 
+    fn tunnelled() -> Vpn {
+        Vpn {
+            tunnel: true,
+            ..healthy().vpn
+        }
+    }
+
     #[test]
-    fn login_page_is_detected_both_ways() {
-        let redirect = Report {
+    fn login_page() {
+        let r = Report {
             portal: Portal::LoginRequired { url: None },
             ..dead()
         };
-        assert_eq!(outcome(&redirect), (Level::No, Action::OpenPortal));
-        let tls = Report {
+        assert_eq!(outcome(&r), (Level::No, Action::OpenPortal));
+        let v = judge(
+            &Report {
+                vpn: tunnelled(),
+                ..r
+            },
+            None,
+        );
+        assert!(v.advice.starts_with("Your VPN can hide"));
+    }
+
+    #[test]
+    fn certificate_problems_each_get_their_own_fix() {
+        let with = |p| Report {
+            cert_problem: Some(p),
             claude: vec![Fetch::Intercepted],
             ..dead()
         };
-        assert_eq!(outcome(&tls), (Level::No, Action::OpenPortal));
+        let swapped = CertProblem::Swapped {
+            issuer: Some("Cabin Wifi".into()),
+        };
+        assert_eq!(outcome(&with(swapped)), (Level::No, Action::OpenPortal));
+        assert_eq!(
+            outcome(&with(CertProblem::WrongClock { minutes: -90 })),
+            (Level::No, Action::FixClock)
+        );
+        assert_eq!(
+            outcome(&with(CertProblem::MacConfused)),
+            (Level::No, Action::Reboot)
+        );
+        let browser_only = Report {
+            cert_problem: Some(CertProblem::MacConfused),
+            ..healthy()
+        };
+        assert_eq!(outcome(&browser_only), (Level::Struggling, Action::Reboot));
+    }
+
+    #[test]
+    fn hung_up_connections_mean_wait() {
+        let r = Report {
+            claude: vec![Fetch::Cut, Fetch::Cut],
+            other_site: Fetch::Cut,
+            ..dead()
+        };
+        let v = judge(&r, None);
+        assert_eq!(v.action, Action::Wait);
+        assert!(v.headline.contains("hangs up"));
+    }
+
+    #[test]
+    fn missing_claude_address_is_not_blamed_on_claude() {
+        let r = Report {
+            claude: vec![Fetch::NameNotFound; 2],
+            ..healthy()
+        };
+        assert_eq!(outcome(&r), (Level::No, Action::Wait));
+    }
+
+    #[test]
+    fn vpn_problems() {
+        let blocked = Report {
+            blocked_on_mac: true,
+            ..dead()
+        };
+        let v = judge(&blocked, None);
+        assert_eq!(v.action, Action::DisableVpn);
+        assert!(v.headline.contains("ExpressVPN"));
+        assert_eq!(
+            outcome(&Report {
+                vpn: tunnelled(),
+                ..dead()
+            }),
+            (Level::No, Action::DisableVpn)
+        );
+        // A VPN that works is not a problem.
+        assert_eq!(
+            outcome(&Report {
+                vpn: tunnelled(),
+                ..healthy()
+            }),
+            (Level::Yes, Action::KeepGoing)
+        );
     }
 
     #[test]
