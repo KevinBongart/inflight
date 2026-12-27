@@ -136,3 +136,7 @@ To simulate a failure yourself, set any of these:
 For example, this pretends that Claude is unreachable:
 
     INFLIGHT_CLAUDE_URL=http://localhost:9 inflight
+
+## License
+
+[MIT](LICENSE)
