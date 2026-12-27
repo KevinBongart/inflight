@@ -19,14 +19,17 @@ pub const PORTAL_TEST_URL: &str = "http://captive.apple.com/hotspot-detect.html"
 const PORTAL_TEST_PAGE: &str =
     "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
 const CLAUDE_URL: &str = "https://api.anthropic.com/api/hello";
-const OTHER_SITE_URL: &str = "https://www.apple.com/library/test/success.html";
+/// A well-known site on the open web. Its short address answers with a
+/// redirect of about 300 bytes, which we don't follow: that is proof enough,
+/// and the home page behind it is a hundred times bigger.
+const OTHER_SITE_URL: &str = "https://wikipedia.org/";
 const STATUS_URL: &str = "https://status.claude.com/api/v2/status.json";
 const DOWNLOAD_URL: &str = "https://speed.cloudflare.com/__down?bytes=100000";
 const UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
 const UPLOAD_BYTES: usize = 50_000;
 const PING_HOST: &str = "1.1.1.1";
 /// Several, because macOS remembers recently used ones.
-const NAMES: &str = "api.anthropic.com,www.apple.com,example.com";
+const NAMES: &str = "api.anthropic.com,www.apple.com,wikipedia.org";
 
 const FETCH_TIMEOUT: u32 = 15;
 const STATUS_TIMEOUT: u32 = 10;
@@ -142,6 +145,11 @@ fn host_and_port(url: &str) -> (String, u16) {
     }
 }
 
+/// The unrelated page we try.
+pub fn other_site_name() -> String {
+    host_and_port(&setting("OTHER_URL", OTHER_SITE_URL)).0
+}
+
 pub fn other_site() -> Fetch {
     let url = setting("OTHER_URL", OTHER_SITE_URL);
     curl(&url, FETCH_TIMEOUT, PAGE_MAX_BYTES, &[])
@@ -210,7 +218,7 @@ fn to_portal(body: &str, report: &Value) -> Portal {
             Portal::LoginRequired { url: None }
         }
         Fetch::Failed(why) => Portal::Unknown(why),
-        Fetch::NameNotFound => Portal::Unknown("couldn't look up the name".into()),
+        Fetch::NameNotFound => Portal::Unknown("the DNS lookup failed".into()),
         Fetch::Cut | Fetch::Skipped => Portal::Unknown("connection dropped".into()),
     }
 }

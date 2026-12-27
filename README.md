@@ -50,15 +50,18 @@ If the terminal says `command not found: inflight`, add `~/.cargo/bin` to your
 To update, run `git pull` in the `inflight` folder, then the `cargo install`
 command again. To remove it, run `cargo uninstall inflight`.
 
-ExpressVPN and Tailscale are optional: inflight only looks at whether they are
-there.
-
 ## What it checks
 
 From your Mac outwards: wifi joined, address given (DHCP), Low Data Mode, VPNs
-(ExpressVPN, Tailscale, others) and whether something on the Mac blocks
-traffic, login page in the way, name lookup (DNS), ping, Claude (two tries),
-certificates and wifi signal. It never changes your settings.
+and whether something on the Mac blocks traffic, public wifi login page, DNS,
+ping, Claude (two tries), SSL certificates and wifi signal. If Claude doesn't
+answer, it also tries wikipedia.org, to tell "Claude is down" from "the
+internet is down". It never changes your settings.
+
+VPNs are recognised by what they do, whichever app they come from: does
+internet traffic take the extra hop through one, which ones does macOS list as
+connected, and does DNS go through one? An app that doesn't register its VPN
+with macOS is still noticed, but shows up as "a VPN", without its name.
 
 It is gentle: a few tiny requests, and extras only when something fails.
 `watch` sends one tiny request a minute while things work, and slows down to
@@ -89,7 +92,7 @@ Reaching Claude decides the answer; the layers below explain why it fails.
 | `src/main.rs` | The command line, a single check, opening the login page |
 | `src/check.rs` | One round of checks: what runs when, and what runs at once |
 | `src/mac.rs` | Looks at this Mac: wifi, address, route, signal, VPNs |
-| `src/web.rs` | Looks at the network: login page, DNS, ping, Claude, speed |
+| `src/web.rs` | Looks at the network: login page, DNS, ping, web page, Claude, speed |
 | `src/certificates.rs` | Finds out why a secure connection was rejected |
 | `src/report.rs` | What was found, as plain data |
 | `src/verdict.rs` | Turns that into one answer; the rules are here |

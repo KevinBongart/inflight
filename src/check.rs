@@ -43,7 +43,7 @@ pub fn run(extras: Extras, show: &mut dyn FnMut(Line) -> io::Result<()>) -> io::
             [
                 device.and_then(mac::low_data_mode).map(show::low_data),
                 show::way_out(route, device),
-                Some(show::vpn(vpn)),
+                Some(show::vpn(&vpn)),
             ]
             .into_iter()
             .flatten()
@@ -77,14 +77,14 @@ pub fn run(extras: Extras, show: &mut dyn FnMut(Line) -> io::Result<()>) -> io::
             join_or(h, || Fetch::Failed(CRASHED.into()))
         });
         if other_site != Fetch::Skipped {
-            show_all(vec![show::other_site(&other_site)])?;
+            show_all(vec![show::other_site(&web::other_site_name(), &other_site)])?;
         }
         show_all(vec![show::claude(&claude)])?;
 
         let cert_problem = find_cert_problem(&claude, &other_site, &first.certs, clock_error);
         let reached = successes(&claude) > 0;
         show_all(
-            show::certificates(cert_problem.as_ref(), reached)
+            show::ssl(cert_problem.as_ref(), reached)
                 .into_iter()
                 .collect(),
         )?;

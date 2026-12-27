@@ -23,7 +23,7 @@ const PAUSES_DOWN: [Duration; 3] = [
 
 /// Only returns when it can't print any more.
 pub fn watch<W: Write>(screen: &mut Screen<W>) -> io::Result<Infallible> {
-    screen.text("Watching gently until you press Ctrl-C.")?;
+    screen.text("Checking Claude about once a minute. Press Ctrl-C to stop.")?;
     screen.gap()?;
     let can_beep = io::stdout().is_terminal();
     let mut previous: Option<Verdict> = None;

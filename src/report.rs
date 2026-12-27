@@ -1,8 +1,6 @@
 //! What the checks found. Plain data, shared by the code that measures
 //! (`mac`, `web`, `certificates`), judges (`verdict`) and prints (`show`).
 
-use std::fmt;
-
 /// Result of one small web request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fetch {
@@ -113,54 +111,24 @@ pub struct Speed {
     pub up: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tailscale {
-    NotInstalled,
-    Off,
-    /// Only reaches your own machines; the internet goes out normally.
-    On,
-    /// Using an exit node: all traffic goes through it.
-    OnForEverything,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What macOS knows about VPNs, whichever app they come from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Vpn {
-    /// Internet traffic really goes through a VPN right now.
+    /// Internet traffic takes the extra hop through a VPN right now.
     pub tunnel: bool,
-    /// ExpressVPN's background service is running, connected or not.
-    pub expressvpn: bool,
-    pub tailscale: Tailscale,
-    pub dns_through_tailscale: bool,
-}
-
-/// An app that may own the tunnel, or block traffic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VpnApp {
-    Tailscale,
-    ExpressVpn,
-    Unknown,
-}
-
-impl fmt::Display for VpnApp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            VpnApp::Tailscale => "Tailscale",
-            VpnApp::ExpressVpn => "ExpressVPN",
-            VpnApp::Unknown => "a VPN",
-        })
-    }
+    /// The VPN carrying that traffic, when macOS says which one it is.
+    pub carrier: Option<String>,
+    /// Every VPN macOS lists as connected. Some only reach private machines,
+    /// and some apps never register theirs, so this proves nothing alone.
+    pub connected: Vec<String>,
+    /// DNS questions go through a VPN, even if other traffic doesn't.
+    pub dns_tunnel: bool,
 }
 
 impl Vpn {
-    /// The likeliest owner of the tunnel, or of a block.
-    pub fn culprit(self) -> VpnApp {
-        if self.tailscale == Tailscale::OnForEverything {
-            VpnApp::Tailscale
-        } else if self.expressvpn {
-            VpnApp::ExpressVpn
-        } else {
-            VpnApp::Unknown
-        }
+    /// What to call the VPN that carries the traffic.
+    pub fn name(&self) -> &str {
+        self.carrier.as_deref().unwrap_or("a VPN")
     }
 }
 
@@ -239,19 +207,5 @@ mod tests {
             answered(500, 99.0),
         ];
         assert_eq!(median_seconds(&three), Some(2.0));
-    }
-
-    #[test]
-    fn names_the_likeliest_vpn() {
-        let vpn = |expressvpn, tailscale| Vpn {
-            tunnel: true,
-            expressvpn,
-            tailscale,
-            dns_through_tailscale: false,
-        };
-        let culprit = |e, t| vpn(e, t).culprit().to_string();
-        assert_eq!(culprit(true, Tailscale::OnForEverything), "Tailscale");
-        assert_eq!(culprit(true, Tailscale::On), "ExpressVPN");
-        assert_eq!(culprit(false, Tailscale::On), "a VPN");
     }
 }

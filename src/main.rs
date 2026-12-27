@@ -85,7 +85,7 @@ fn main() -> ExitCode {
 }
 
 fn check_once<W: Write>(screen: &mut Screen<W>, speed: bool) -> io::Result<ExitCode> {
-    screen.text("Checking, this takes up to a minute on a bad connection…")?;
+    screen.text("Checking your connection. This can take up to a minute.")?;
     screen.gap()?;
     let extras = Extras {
         signal: true,
@@ -113,7 +113,7 @@ fn exit_code(level: Level) -> ExitCode {
 }
 
 fn open_portal<W: Write>(screen: &mut Screen<W>) -> io::Result<ExitCode> {
-    screen.text("Looking for the login page…")?;
+    screen.text("Looking for the wifi's login page.")?;
     let portal = web::portal().portal;
     if let Portal::Unknown(why) = &portal {
         screen.text(&format!(

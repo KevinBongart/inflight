@@ -1,17 +1,12 @@
 //! What this Mac knows without using the internet: its wifi, address and
 //! route, VPNs and Low Data Mode. All read-only, and sends no traffic.
 
-use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::command::{LOCAL, run};
-use crate::report::{Address, Tailscale, Vpn, Wifi};
-
-const TAILSCALE: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-/// Tailscale's own name server, the same on every Mac.
-const TAILSCALE_DNS: &str = "100.100.100.100";
+use crate::report::{Address, Vpn, Wifi};
 
 fn stdout(program: &str, args: &[&str]) -> Option<String> {
     run(program, args, LOCAL).map(|o| o.stdout)
@@ -86,7 +81,16 @@ fn time_of_day(date: &str) -> Option<String> {
 /// "utun…" behind a VPN, None when there is no way out. Asks about a real
 /// address because VPNs often leave the "default" route untouched.
 pub fn internet_route() -> Option<String> {
-    parse_route(&stdout("/sbin/route", &["-n", "get", "1.1.1.1"])?)
+    route_to("1.1.1.1")
+}
+
+fn route_to(address: &str) -> Option<String> {
+    let family = if address.contains(':') {
+        "-inet6"
+    } else {
+        "-inet"
+    };
+    parse_route(&stdout("/sbin/route", &["-n", "get", family, address])?)
 }
 
 fn parse_route(route: &str) -> Option<String> {
@@ -119,15 +123,53 @@ fn parse_signal(profile: &Value) -> Option<i32> {
 
 // ---- VPNs ----
 
+const SCUTIL: &str = "/usr/sbin/scutil";
+
+/// Recognises any VPN by what it does to this Mac, not by its app.
 pub fn vpn(route: Option<&str>) -> Vpn {
-    let processes = stdout("/bin/ps", &["-axo", "comm"]).unwrap_or_default();
-    let dns = stdout("/usr/sbin/scutil", &["--dns"]).unwrap_or_default();
+    let tunnel = route.is_some_and(is_tunnel);
+    let list = stdout(SCUTIL, &["--nc", "list"]).unwrap_or_default();
+    let profiles = connected_profiles(&list);
+    let carrier = profiles
+        .iter()
+        .find(|p| tunnel && carries_traffic(p.id))
+        .map(|p| p.name.to_string());
+    let dns = stdout(SCUTIL, &["--dns"]).unwrap_or_default();
+    let dns_route = first_nameserver(&dns).and_then(route_to);
     Vpn {
-        tunnel: route.is_some_and(is_tunnel),
-        expressvpn: runs_expressvpn(&processes),
-        tailscale: tailscale(),
-        dns_through_tailscale: first_nameserver(&dns) == Some(TAILSCALE_DNS),
+        tunnel,
+        carrier,
+        connected: profiles.iter().map(|p| p.name.to_string()).collect(),
+        dns_tunnel: dns_route.is_some_and(|r| is_tunnel(&r)),
     }
+}
+
+/// A VPN registered in System Settings, by whichever app.
+#[derive(Debug, PartialEq, Eq)]
+struct Profile<'a> {
+    id: &'a str,
+    name: &'a str,
+}
+
+/// Reads lines such as `* (Connected)  <id> VPN (com.example) "Name"  [VPN:…]`.
+fn connected_profiles(list: &str) -> Vec<Profile<'_>> {
+    list.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("(Connected)")?;
+            let (_, quoted) = rest.split_once('"')?;
+            let (name, _) = quoted.rsplit_once('"')?;
+            let id = rest.split_whitespace().next()?;
+            Some(Profile { id, name })
+        })
+        .collect()
+}
+
+fn carries_traffic(profile_id: &str) -> bool {
+    stdout(SCUTIL, &["--nc", "status", profile_id]).is_some_and(|s| is_primary(&s))
+}
+
+fn is_primary(status: &str) -> bool {
+    status.lines().any(|l| l.trim() == "IsPrimaryInterface : 1")
 }
 
 pub fn is_tunnel(interface: &str) -> bool {
@@ -136,32 +178,9 @@ pub fn is_tunnel(interface: &str) -> bool {
         .any(|t| interface.starts_with(t))
 }
 
-fn runs_expressvpn(processes: &str) -> bool {
-    processes.lines().any(|p| p.ends_with("/expressvpnd"))
-}
-
 fn first_nameserver(dns: &str) -> Option<&str> {
     dns.lines()
         .find_map(|l| l.trim().strip_prefix("nameserver[0] : "))
-}
-
-fn tailscale() -> Tailscale {
-    if !Path::new(TAILSCALE).exists() {
-        return Tailscale::NotInstalled;
-    }
-    stdout(TAILSCALE, &["status", "--json", "--peers=false"])
-        .and_then(|out| serde_json::from_str(&out).ok())
-        .map_or(Tailscale::Off, |status| parse_tailscale(&status))
-}
-
-fn parse_tailscale(status: &Value) -> Tailscale {
-    if status["BackendState"] != "Running" {
-        Tailscale::Off
-    } else if status["ExitNodeStatus"].is_object() {
-        Tailscale::OnForEverything
-    } else {
-        Tailscale::On
-    }
 }
 
 // ---- Low Data Mode ----
@@ -313,38 +332,41 @@ mod tests {
     }
 
     #[test]
-    fn finds_expressvpn_service() {
-        let path = "/Library/Application Support/com.expressvpn.ExpressVPN/expressvpnd";
-        assert!(runs_expressvpn(&format!("/sbin/launchd\n{path}\n")));
-        assert!(!runs_expressvpn("/sbin/launchd\n/tmp/notexpressvpnd\n"));
+    fn lists_connected_vpns_from_any_app() {
+        let list = r#"Available network connection services in the current set (*=enabled):
+* (Disconnected)   11111111-AAAA VPN (com.example.off) "Office"    [VPN:com.example.off]
+* (Connected)      22222222-BBBB VPN (com.example.mesh) "My "home" VPN"    [VPN:com.example.mesh]
+  (Connected)      33333333-CCCC IPSec "Plain"    [IPSec]
+"#;
+        let expected = [
+            Profile {
+                id: "22222222-BBBB",
+                name: "My \"home\" VPN",
+            },
+            Profile {
+                id: "33333333-CCCC",
+                name: "Plain",
+            },
+        ];
+        assert_eq!(connected_profiles(list), expected);
+        for odd in ["", "* (Connected)", "* (Connected) 1 VPN \"cut"] {
+            assert_eq!(connected_profiles(odd), [], "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_connected_vpn_may_not_carry_the_traffic() {
+        let status = "Connected\nExtended Status <dictionary> {\n  IsPrimaryInterface : 0\n}";
+        assert!(!is_primary(status));
+        assert!(is_primary(&status.replace(": 0", ": 1")));
+        assert!(!is_primary("No service"));
     }
 
     #[test]
     fn finds_first_name_server() {
         let dns = "resolver #1\n  nameserver[0] : 100.100.100.100\n  nameserver[1] : 1.1.1.1\n";
-        assert_eq!(first_nameserver(dns), Some(TAILSCALE_DNS));
+        assert_eq!(first_nameserver(dns), Some("100.100.100.100"));
         assert_eq!(first_nameserver("No DNS configuration available"), None);
-    }
-
-    #[test]
-    fn reads_tailscale_state() {
-        let cases = [
-            (json!({}), Tailscale::Off),
-            (json!({"BackendState": "Stopped"}), Tailscale::Off),
-            (json!({"BackendState": "NeedsLogin"}), Tailscale::Off),
-            (json!({"BackendState": "Running"}), Tailscale::On),
-            (
-                json!({"BackendState": "Running", "ExitNodeStatus": null}),
-                Tailscale::On,
-            ),
-            (
-                json!({"BackendState": "Running", "ExitNodeStatus": {"Online": true}}),
-                Tailscale::OnForEverything,
-            ),
-        ];
-        for (status, expected) in cases {
-            assert_eq!(parse_tailscale(&status), expected, "{status}");
-        }
     }
 
     #[test]

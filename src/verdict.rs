@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use crate::report::{
-    Address, CertProblem, Fetch, Ping, Portal, Report, VpnApp, Wifi, median_seconds, successes,
+    Address, CertProblem, Fetch, Ping, Portal, Report, Vpn, Wifi, median_seconds, successes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,14 +90,15 @@ fn struggling(headline: &str, advice: &str) -> Verdict {
     verdict(Level::Struggling, Action::Wait, headline, advice)
 }
 
-fn how_to_disable(app: VpnApp) -> &'static str {
-    match app {
-        VpnApp::Tailscale => "Click Tailscale in the menu bar and disconnect.",
-        VpnApp::ExpressVpn => {
-            "Open ExpressVPN and disconnect. If that isn't enough, turn off Network Lock in its settings, then quit it."
-        }
-        VpnApp::Unknown => "Turn off any VPN or firewall app you have running.",
-    }
+fn how_to_disable(vpn: &Vpn) -> String {
+    let disconnect = match &vpn.carrier {
+        Some(name) => format!("Disconnect {name}."),
+        None if vpn.tunnel => "Disconnect your VPN.".into(),
+        None => "Turn off any VPN or firewall app you have running.".into(),
+    };
+    format!(
+        "{disconnect} If that isn't enough, turn off the VPN app's kill switch (ExpressVPN calls it Network Lock), then quit the app."
+    )
 }
 
 // ---- Claude answers ----
@@ -121,7 +122,7 @@ fn judge_reachable(r: &Report, ok: usize) -> Verdict {
     if r.cert_problem == Some(CertProblem::MacConfused) {
         return mac_confused(
             Level::Struggling,
-            "Claude answers, but your Mac rejects valid certificates",
+            "Claude answers, but your Mac rejects valid SSL certificates",
         );
     }
     let Some((headline, reason)) = weakness(r, ok) else {
@@ -129,14 +130,13 @@ fn judge_reachable(r: &Report, ok: usize) -> Verdict {
     };
     let mut advice = vec![reason, PATIENT.to_string()];
     if r.vpn.tunnel {
-        let app = r.vpn.culprit();
         advice.push(format!(
-            "You're going through {app}, which slows things down. {}",
-            how_to_disable(app)
+            "You're going through {}, which slows things down. {}",
+            r.vpn.name(),
+            how_to_disable(&r.vpn)
         ));
-    }
-    if r.names.some_missing() && r.vpn.dns_through_tailscale {
-        advice.push("Tailscale is handling name lookups: try disconnecting it.".into());
+    } else if r.names.some_missing() && r.vpn.dns_tunnel {
+        advice.push("Your DNS goes through a VPN: try disconnecting it.".into());
     }
     if r.signal_dbm.is_some_and(|dbm| dbm < WEAK_SIGNAL_DBM) {
         advice.push(
@@ -162,7 +162,7 @@ fn weakness(r: &Report, ok: usize) -> Option<(&'static str, String)> {
     } else if r.names.some_missing() {
         Some((
             patchy,
-            "Looking up site names (DNS) keeps failing, so Claude may stall now and then.".into(),
+            "Some DNS lookups fail, so Claude may stall now and then.".into(),
         ))
     } else if matches!(r.ping, Ping::Answered { loss_percent, .. } if loss_percent >= HEAVY_LOSS_PERCENT)
     {
@@ -198,12 +198,16 @@ fn judge_unreachable(r: &Report, down_for: Option<Duration>) -> Verdict {
 }
 
 fn blocked_on_this_mac(r: &Report) -> Option<Verdict> {
-    let app = r.vpn.culprit();
+    let culprit = if r.vpn.tunnel {
+        r.vpn.name()
+    } else {
+        "a VPN or firewall"
+    };
     r.blocked_on_mac.then(|| {
         no(
             Action::DisableVpn,
-            &format!("Something on this Mac blocks the internet, probably {app}"),
-            &format!("The wifi isn't the problem. {}", how_to_disable(app)),
+            &format!("Something on this Mac blocks the internet, probably {culprit}"),
+            &format!("The wifi isn't the problem. {}", how_to_disable(&r.vpn)),
         )
     })
 }
@@ -215,7 +219,7 @@ fn login_required(r: &Report) -> Option<Verdict> {
     let run = if r.vpn.tunnel {
         format!(
             "Your VPN can hide the login page. {} Then run",
-            how_to_disable(r.vpn.culprit())
+            how_to_disable(&r.vpn)
         )
     } else {
         "Run".to_string()
@@ -234,7 +238,7 @@ fn judge_certificates(problem: &CertProblem) -> Verdict {
         CertProblem::WrongClock { minutes } => no(
             Action::FixClock,
             &format!(
-                "Your Mac's clock is off by {} minutes, so certificates look invalid",
+                "Your Mac's clock is off by {} minutes, so SSL certificates look invalid",
                 minutes.abs()
             ),
             "In System Settings, General, Date & Time, turn \"set time automatically\" off and on, or set it by hand.",
@@ -256,7 +260,7 @@ fn judge_certificates(problem: &CertProblem) -> Verdict {
             "It has already stopped, so check again in a minute. If it keeps coming back, run `inflight portal` in case your login or pass has lapsed. Rebooting won't help.",
         ),
         CertProblem::MacConfused => {
-            mac_confused(Level::No, "Your Mac is rejecting valid certificates")
+            mac_confused(Level::No, "Your Mac is rejecting valid SSL certificates")
         }
     }
 }
@@ -276,14 +280,13 @@ fn internet_works(r: &Report) -> bool {
 }
 
 fn stuck_in_vpn(r: &Report) -> Option<Verdict> {
-    let app = r.vpn.culprit();
     (r.vpn.tunnel && !internet_works(r)).then(|| {
         no(
             Action::DisableVpn,
-            &format!("Nothing gets through {app}"),
+            &format!("Nothing gets through {}", r.vpn.name()),
             &format!(
                 "Try without it before blaming the wifi. {}",
-                how_to_disable(app)
+                how_to_disable(&r.vpn)
             ),
         )
     })
@@ -295,7 +298,7 @@ fn claude_name_not_found(r: &Report) -> Option<Verdict> {
         no(
             Action::Wait,
             "The internet works, but your Mac can't find Claude's address",
-            "macOS remembers a failed lookup for a while, even once it would work again. It usually clears within a minute or two, so check again then. To clear it now, run: sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder",
+            "macOS remembers a failed DNS lookup for a while, even once it would work again. It usually clears within a minute or two, so check again then. To clear it now, run: sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder",
         )
     })
 }
@@ -390,7 +393,7 @@ fn no_internet(down_for: Option<Duration>) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Names, Speed, Tailscale, Vpn};
+    use crate::report::{Names, Speed};
 
     fn answered(seconds: f64) -> Fetch {
         error(200, seconds)
@@ -402,12 +405,7 @@ mod tests {
 
     fn healthy() -> Report {
         Report {
-            vpn: Vpn {
-                tunnel: false,
-                expressvpn: true,
-                tailscale: Tailscale::Off,
-                dns_through_tailscale: false,
-            },
+            vpn: Vpn::default(),
             blocked_on_mac: false,
             cert_problem: None,
             wifi: Wifi::Joined,
@@ -450,7 +448,8 @@ mod tests {
     fn tunnelled() -> Vpn {
         Vpn {
             tunnel: true,
-            ..healthy().vpn
+            carrier: Some("Office".into()),
+            ..Vpn::default()
         }
     }
 
@@ -558,27 +557,27 @@ mod tests {
         let r = Report {
             claude: vec![answered(9.0)],
             names: Names { found: 1, asked: 3 },
-            vpn: Vpn {
-                dns_through_tailscale: true,
-                ..tunnelled()
-            },
+            vpn: tunnelled(),
             signal_dbm: Some(-88),
             ..healthy()
         };
-        let v = expect(
-            &r,
-            Level::Struggling,
-            Action::Wait,
-            "going through ExpressVPN",
-        );
-        assert!(v.advice.contains("Tailscale is handling name lookups"));
+        let v = expect(&r, Level::Struggling, Action::Wait, "through Office");
         assert!(v.advice.contains("signal is weak"));
+        let only_dns = Report {
+            vpn: Vpn {
+                dns_tunnel: true,
+                ..Vpn::default()
+            },
+            ..r
+        };
+        let v = judge(&only_dns, None);
+        assert!(v.advice.contains("DNS goes through a VPN"), "{v:?}");
         let bare = Report {
             claude: vec![answered(9.0)],
             ..healthy()
         };
         let v = judge(&bare, None);
-        for extra in ["ExpressVPN", "Tailscale", "signal"] {
+        for extra in ["VPN", "signal"] {
             assert!(!v.advice.contains(extra), "{extra}");
         }
     }
@@ -695,7 +694,7 @@ mod tests {
             &blocked,
             Level::No,
             Action::DisableVpn,
-            "probably ExpressVPN",
+            "probably a VPN or firewall",
         );
         let stuck = Report {
             vpn: tunnelled(),
@@ -716,22 +715,24 @@ mod tests {
     }
 
     #[test]
-    fn each_vpn_gets_its_own_instructions() {
-        let with = |expressvpn, tailscale| Report {
+    fn vpn_advice_uses_the_name_when_known() {
+        let with = |tunnel, carrier: Option<&str>| Report {
             vpn: Vpn {
-                expressvpn,
-                tailscale,
-                ..tunnelled()
+                tunnel,
+                carrier: carrier.map(str::to_string),
+                ..Vpn::default()
             },
+            blocked_on_mac: !tunnel,
             ..dead()
         };
         let cases = [
-            (with(true, Tailscale::Off), "Network Lock"),
-            (with(true, Tailscale::OnForEverything), "Click Tailscale"),
-            (with(false, Tailscale::Off), "any VPN or firewall app"),
+            (with(true, Some("Office")), "Disconnect Office."),
+            (with(true, None), "Disconnect your VPN."),
+            (with(false, None), "any VPN or firewall app"),
         ];
         for (report, words) in cases {
-            expect(&report, Level::No, Action::DisableVpn, words);
+            let v = expect(&report, Level::No, Action::DisableVpn, words);
+            assert!(v.advice.contains("Network Lock"), "{v:?}");
         }
     }
 

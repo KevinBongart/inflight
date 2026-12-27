@@ -8,8 +8,7 @@ use anstyle::{AnsiColor, Style};
 
 use crate::mac;
 use crate::report::{
-    Address, CertProblem, Fetch, Names, Ping, Portal, Speed, Tailscale, Vpn, VpnApp, Wifi,
-    median_seconds, successes,
+    Address, CertProblem, Fetch, Names, Ping, Portal, Speed, Vpn, Wifi, median_seconds, successes,
 };
 use crate::verdict::{Level, Verdict, WEAK_SIGNAL_DBM};
 
@@ -195,34 +194,32 @@ pub fn way_out(route: Option<&str>, wifi_device: Option<&str>) -> Option<Line> {
     }
 }
 
-pub fn vpn(vpn: Vpn) -> Line {
-    let owner = vpn.tunnel.then(|| vpn.culprit());
-    let express = vpn
-        .expressvpn
-        .then_some(if owner == Some(VpnApp::ExpressVpn) {
-            "ExpressVPN looks connected"
-        } else {
-            "ExpressVPN is not connected"
-        });
-    let tailscale = match vpn.tailscale {
-        Tailscale::NotInstalled => None,
-        Tailscale::Off => Some("Tailscale is off"),
-        Tailscale::On => Some("Tailscale is on, only for your own machines"),
-        Tailscale::OnForEverything => Some("Tailscale carries all your traffic"),
+pub fn vpn(vpn: &Vpn) -> Line {
+    let connected = vpn.connected.join(", ");
+    let (mark, detail) = match (vpn.tunnel, &vpn.carrier) {
+        (true, None) if !connected.is_empty() => (
+            Mark::Meh,
+            format!("your internet traffic goes through a VPN (connected: {connected})"),
+        ),
+        (true, _) => (
+            Mark::Meh,
+            format!("your internet traffic goes through {}", vpn.name()),
+        ),
+        (false, _) if connected.is_empty() => (Mark::Good, "not in use".into()),
+        (false, _) => (
+            Mark::Good,
+            format!("{connected} connected, but your internet traffic doesn't go through it"),
+        ),
     };
-    let other = (owner == Some(VpnApp::Unknown)).then_some("a VPN carries your traffic");
-    let parts: Vec<&str> = [express, tailscale, other].into_iter().flatten().collect();
-    let mark = if vpn.tunnel { Mark::Meh } else { Mark::Good };
-    if parts.is_empty() {
-        line(mark, "VPN", "none")
-    } else {
-        line(mark, "VPN", parts.join(", "))
-    }
+    line(mark, "VPN", detail)
 }
 
 pub fn portal(portal: &Portal) -> Line {
     let (mark, detail) = match portal {
-        Portal::Clear { seconds } => (Mark::Good, format!("not in the way ({seconds:.1}s)")),
+        Portal::Clear { seconds } => (
+            Mark::Good,
+            format!("no public wifi login page is blocking you ({seconds:.1}s)"),
+        ),
         Portal::LoginRequired { url } => {
             let at = url.as_ref().map(|u| format!(": {u}")).unwrap_or_default();
             (Mark::Bad, format!("you need to log in{at}"))
@@ -234,17 +231,17 @@ pub fn portal(portal: &Portal) -> Line {
 
 pub fn names(names: Names) -> Line {
     let Names { found, asked } = names;
-    let (mark, detail) = if found == 0 {
-        (Mark::Bad, "site names can't be found (DNS)".into())
-    } else if names.some_missing() {
-        (
-            Mark::Meh,
-            format!("found {found} of {asked} site names (DNS)"),
-        )
-    } else {
-        (Mark::Good, "works (DNS)".into())
+    let mark = match found {
+        0 => Mark::Bad,
+        _ if names.some_missing() => Mark::Meh,
+        _ => Mark::Good,
     };
-    line(mark, "Name lookup", detail)
+    let detail = if mark == Mark::Good {
+        "ok".into()
+    } else {
+        format!("{found}/{asked} ok")
+    };
+    line(mark, "DNS", detail)
 }
 
 pub fn ping(ping: Ping, blocked_on_mac: bool) -> Line {
@@ -275,18 +272,18 @@ fn describe(fetch: &Fetch) -> String {
         Fetch::Answered { status, seconds } if *status >= 400 => {
             format!("error {status} after {seconds:.1}s")
         }
-        Fetch::Answered { seconds, .. } => format!("loads in {seconds:.1}s"),
-        Fetch::Intercepted => "certificate rejected".into(),
+        Fetch::Answered { seconds, .. } => format!("answered in {seconds:.1}s"),
+        Fetch::Intercepted => "SSL certificate rejected".into(),
         Fetch::Failed(why) => why.clone(),
-        Fetch::Cut => "the secure connection was hung up on".into(),
-        Fetch::NameNotFound => "couldn't look up the name (DNS)".into(),
+        Fetch::Cut => "the SSL connection was cut".into(),
+        Fetch::NameNotFound => "DNS lookup failed".into(),
         Fetch::Skipped => "not checked".into(),
     }
 }
 
-pub fn other_site(fetch: &Fetch) -> Line {
+pub fn other_site(site: &str, fetch: &Fetch) -> Line {
     let mark = if fetch.ok() { Mark::Good } else { Mark::Bad };
-    line(mark, "Tiny web page", describe(fetch))
+    line(mark, "Web page", format!("{site}: {}", describe(fetch)))
 }
 
 pub fn claude(claude: &[Fetch]) -> Line {
@@ -304,31 +301,34 @@ pub fn claude(claude: &[Fetch]) -> Line {
 }
 
 /// Says nothing when no certificate was seen.
-pub fn certificates(problem: Option<&CertProblem>, reached: bool) -> Option<Line> {
+pub fn ssl(problem: Option<&CertProblem>, reached: bool) -> Option<Line> {
     let (mark, detail) = match problem {
         Some(CertProblem::WrongClock { minutes }) => (
             Mark::Bad,
             format!(
-                "rejected: this Mac's clock is off by {} minutes",
+                "certificates rejected: this Mac's clock is off by {} minutes",
                 minutes.abs()
             ),
         ),
         Some(CertProblem::Swapped { issuer }) => (
             Mark::Bad,
             format!(
-                "replaced by the network (signed by \"{}\")",
+                "certificates replaced by the network (signed by \"{}\")",
                 issuer.as_deref().unwrap_or("unknown")
             ),
         ),
         Some(CertProblem::Passing) => (
             Mark::Meh,
-            "replaced by the network for a moment, genuine again now".into(),
+            "certificates replaced by the network for a moment, genuine again now".into(),
         ),
-        Some(CertProblem::MacConfused) => (Mark::Bad, "valid, but this Mac rejects them".into()),
-        None if reached => (Mark::Good, "genuine".into()),
+        Some(CertProblem::MacConfused) => (
+            Mark::Bad,
+            "certificates are valid, but this Mac rejects them".into(),
+        ),
+        None if reached => (Mark::Good, "certificates are genuine".into()),
         None => return None,
     };
-    Some(line(mark, "Certificates", detail))
+    Some(line(mark, "SSL", detail))
 }
 
 pub fn speed(speed: Speed) -> Line {
@@ -340,11 +340,13 @@ pub fn speed(speed: Speed) -> Line {
     line(Mark::Info, "Speed", detail)
 }
 
+const SIGNAL: &str = "Wifi signal";
+
 pub fn signal(dbm: Option<i32>) -> Line {
     match dbm {
-        Some(d) if d < WEAK_SIGNAL_DBM => line(Mark::Meh, "Signal", format!("weak ({d} dBm)")),
-        Some(d) => line(Mark::Good, "Signal", format!("good enough ({d} dBm)")),
-        None => line(Mark::Info, "Signal", "unknown"),
+        Some(d) if d < WEAK_SIGNAL_DBM => line(Mark::Meh, SIGNAL, format!("weak ({d} dBm)")),
+        Some(d) => line(Mark::Good, SIGNAL, format!("good enough ({d} dBm)")),
+        None => line(Mark::Info, SIGNAL, "unknown"),
     }
 }
 
@@ -481,32 +483,23 @@ mod tests {
 
     #[test]
     fn describes_vpns() {
-        use Tailscale::{NotInstalled, Off, On, OnForEverything};
-        let with = |tunnel, expressvpn, tailscale| {
-            vpn(Vpn {
+        let with = |tunnel, carrier: Option<&str>, connected: &[&str]| {
+            vpn(&Vpn {
                 tunnel,
-                expressvpn,
-                tailscale,
-                dns_through_tailscale: false,
+                carrier: carrier.map(str::to_string),
+                connected: connected.iter().map(ToString::to_string).collect(),
+                dns_tunnel: false,
             })
         };
-        assert_eq!(with(false, false, NotInstalled).detail, "none");
-        expect(
-            &with(false, true, Off),
-            Mark::Good,
-            "ExpressVPN is not connected, Tailscale is off",
-        );
-        expect(
-            &with(true, true, On),
-            Mark::Meh,
-            "ExpressVPN looks connected",
-        );
-        expect(
-            &with(true, true, OnForEverything),
-            Mark::Meh,
-            "ExpressVPN is not connected, Tailscale carries all",
-        );
-        expect(&with(true, false, On), Mark::Meh, "a VPN carries");
+        expect(&with(false, None, &[]), Mark::Good, "not in use");
+        let private = with(false, None, &["Mesh"]);
+        expect(&private, Mark::Good, "Mesh connected, but");
+        // Some apps don't tell macOS about their VPN.
+        expect(&with(true, None, &[]), Mark::Meh, "through a VPN");
+        let unsure = with(true, None, &["Mesh"]);
+        expect(&unsure, Mark::Meh, "through a VPN (connected: Mesh)");
+        let known = with(true, Some("Office"), &["Mesh", "Office"]);
+        assert_eq!(known.detail, "your internet traffic goes through Office");
     }
 
     #[test]
@@ -520,7 +513,7 @@ mod tests {
         expect(
             &portal(&Portal::Clear { seconds: 1.42 }),
             Mark::Good,
-            "not in the way (1.4s)",
+            "no public wifi login page is blocking you (1.4s)",
         );
         let login = |url: Option<&str>| {
             portal(&Portal::LoginRequired {
@@ -538,9 +531,9 @@ mod tests {
 
     #[test]
     fn describes_names_and_ping() {
-        expect(&names(Names { found: 0, asked: 3 }), Mark::Bad, "can't");
-        expect(&names(Names { found: 1, asked: 3 }), Mark::Meh, "1 of 3");
-        expect(&names(Names { found: 3, asked: 3 }), Mark::Good, "works");
+        expect(&names(Names { found: 0, asked: 3 }), Mark::Bad, "0/3 ok");
+        expect(&names(Names { found: 1, asked: 3 }), Mark::Meh, "1/3 ok");
+        expect(&names(Names { found: 3, asked: 3 }), Mark::Good, "ok");
         let answered = |loss_percent, avg_ms| Ping::Answered {
             loss_percent,
             avg_ms,
@@ -576,20 +569,27 @@ mod tests {
     fn describes_failures_of_another_site() {
         let cases = [
             (Fetch::Intercepted, "certificate rejected"),
-            (Fetch::Cut, "hung up"),
-            (Fetch::NameNotFound, "look up the name"),
+            (Fetch::Cut, "was cut"),
+            (Fetch::NameNotFound, "DNS lookup failed"),
             (Fetch::timed_out(), "no answer in time"),
         ];
         for (fetch, words) in cases {
-            expect(&other_site(&fetch), Mark::Bad, words);
+            expect(&other_site("a.example", &fetch), Mark::Bad, words);
         }
+        let fine = Fetch::Answered {
+            status: 301,
+            seconds: 1.0,
+        };
+        let shown = other_site("a.example", &fine);
+        assert_eq!(shown.detail, "a.example: answered in 1.0s");
+        assert_eq!(shown.mark, Mark::Good);
     }
 
     #[test]
-    fn describes_certificates() {
-        assert_eq!(certificates(None, false), None);
-        expect(&certificates(None, true).unwrap(), Mark::Good, "genuine");
-        let show = |p| certificates(Some(&p), false).unwrap();
+    fn describes_ssl() {
+        assert_eq!(ssl(None, false), None);
+        expect(&ssl(None, true).unwrap(), Mark::Good, "genuine");
+        let show = |p| ssl(Some(&p), false).unwrap();
         let clock = CertProblem::WrongClock { minutes: -5 };
         expect(&show(clock), Mark::Bad, "off by 5 minutes");
         let swapped = CertProblem::Swapped { issuer: None };

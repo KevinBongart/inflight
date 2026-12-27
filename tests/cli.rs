@@ -219,7 +219,7 @@ fn healthy_network_is_a_yes() {
         &["✓ Claude", "2 of 2", "YES  Claude should work", "-60 dBm"],
     );
     assert_eq!(network.claude_requests.load(Ordering::SeqCst), 2);
-    for extra in ["Tiny web page", "Speed", "status page"] {
+    for extra in ["Web page", "Speed", "status page"] {
         assert!(!ran.stdout.contains(extra), "{ran:#?}");
     }
 }
@@ -252,7 +252,7 @@ fn claude_down_shows_its_status_page_safely() {
         2,
         &[
             "✗ Claude        error 529",
-            "✓ Tiny web page",
+            "✓ Web page      127.0.0.1: answered in",
             "Claude can't be reached",
             "status page says: Major [31mOutage",
         ],
@@ -291,7 +291,7 @@ fn a_swapped_certificate_names_the_impostor() {
     ran.expect(
         2,
         &[
-            "certificate rejected",
+            "SSL certificate rejected",
             "replaced by the network (signed by \"Cabin Wifi\")",
             "answering in place of secure sites",
         ],
